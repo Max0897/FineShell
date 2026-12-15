@@ -128,13 +128,12 @@ pub(super) fn write_remote_text_file(
 
     let remote_path = Path::new(path);
     let temporary_path = remote_text_temporary_path(remote_path)?;
-    let permissions = current.permissions.unwrap_or(0o644);
     let result = (|| -> Result<SftpTextFile, String> {
         let mut temporary = sftp
             .open_mode(
                 &temporary_path,
                 OpenFlags::WRITE | OpenFlags::TRUNCATE | OpenFlags::EXCLUSIVE,
-                permissions as i32,
+                0o600,
                 OpenType::File,
             )
             .map_err(|error| format!("无法创建远程编辑临时文件：{error}"))?;
@@ -146,23 +145,10 @@ pub(super) fn write_remote_text_file(
             .map_err(|error| format!("无法刷新远程编辑临时文件：{error}"))?;
         drop(temporary);
 
-        sftp.setstat(
-            &temporary_path,
-            FileStat {
-                size: None,
-                uid: None,
-                gid: None,
-                perm: Some(permissions),
-                atime: None,
-                mtime: None,
-            },
-        )
-        .map_err(|error| format!("无法保留远程文件权限：{error}"))?;
-        // Saving swaps in a new file; keep the original owner where allowed,
-        // e.g. root editing another user's authorized_keys.
-        if let Ok(original) = sftp.stat(remote_path) {
-            inherit_replaced_file_attributes(sftp, &original, &temporary_path);
-        }
+        let original = sftp
+            .lstat(remote_path)
+            .map_err(|error| format!("无法读取远程原文件属性：{error}"))?;
+        inherit_replaced_file_attributes(sftp, &original, &temporary_path)?;
         let backup_path = replace_remote_text_file(sftp, &temporary_path, remote_path)?;
 
         let verification = read_remote_text_file(sftp, path).and_then(|updated| {

@@ -387,6 +387,14 @@ fn finish_scp_upload(channel: &mut ssh2::Channel) -> Result<(), String> {
         .map_err(|error| format!("等待远程上传通道关闭失败：{error}"))
 }
 
+fn upload_target_stat(sftp: &Sftp, path: &Path) -> Result<Option<FileStat>, String> {
+    match sftp.lstat(path).map_err(std::io::Error::from) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("无法读取远程目标属性：{error}")),
+    }
+}
+
 pub(super) fn upload_file(
     session: &Session,
     readiness_socket: TcpStream,
@@ -403,9 +411,12 @@ pub(super) fn upload_file(
         return Err("当前仅支持上传文件".to_string());
     }
     let total = metadata.len();
-    if remote_exists(sftp, remote_path) && !task.overwrite {
+    let replacing = upload_target_stat(sftp, remote_path)?.is_some();
+    if replacing && !task.overwrite {
         return Err("远程目标已存在，需要确认覆盖".to_string());
     }
+    // Start new overwrite parts with private permissions until verified.
+    let upload_mode = if replacing { 0o600 } else { 0o644 };
     let temporary_path = remote_upload_temporary_path(&remote_path_text, task.transfer_id)?;
     let temporary_exists = remote_exists(sftp, &temporary_path);
 
@@ -438,7 +449,8 @@ pub(super) fn upload_file(
         // and atomic promotion. Existing parts stay on SFTP for resume.
         if transferred == 0 && !temporary_exists {
             if let Ok(scp_socket) = readiness_socket.try_clone() {
-                if let Ok(mut channel) = session.scp_send(&temporary_path, 0o644, total, None) {
+                if let Ok(mut channel) = session.scp_send(&temporary_path, upload_mode, total, None)
+                {
                     let nonblocking = NonblockingSessionGuard::new(session);
                     let mut socket_waiter = TransferSocketWaiter::new(scp_socket)?;
                     let upload_result = write_scp_upload(
@@ -485,14 +497,19 @@ pub(super) fn upload_file(
         }
 
         let mut target = if transferred == 0 {
-            sftp.create(&temporary_path)
-                .map_err(|error| format!("无法创建远程临时文件：{error}"))?
+            sftp.open_mode(
+                &temporary_path,
+                OpenFlags::WRITE | OpenFlags::TRUNCATE,
+                upload_mode,
+                OpenType::File,
+            )
+            .map_err(|error| format!("无法创建远程临时文件：{error}"))?
         } else {
             let mut target = sftp
                 .open_mode(
                     &temporary_path,
                     OpenFlags::WRITE | OpenFlags::CREATE,
-                    0o644,
+                    upload_mode,
                     OpenType::File,
                 )
                 .map_err(|error| format!("无法打开未完成上传文件：{error}"))?;
@@ -549,33 +566,59 @@ pub(super) fn upload_file(
     Ok(())
 }
 
-/// Carries the replaced file's owner and permission bits over to the file
-/// that takes its place, so overwriting a script keeps it executable and
-/// overwriting another user's file as root keeps it theirs. Best effort:
-/// only root or the owner may chown, and the content is what matters most.
+/// Both uploads and editor saves must finish this check before moving the
+/// original file aside. Some servers acknowledge changes without applying them.
 pub(super) fn inherit_replaced_file_attributes(
     sftp: &Sftp,
     original: &FileStat,
     replacement: &Path,
-) {
-    let attributes = |uid, gid, perm| FileStat {
+) -> Result<(), String> {
+    sync_replacement_attributes(
+        original,
+        || sftp.lstat(replacement),
+        |attributes| sftp.setstat(replacement, attributes),
+    )
+}
+
+fn sync_replacement_attributes(
+    original: &FileStat,
+    mut read: impl FnMut() -> Result<FileStat, ssh2::Error>,
+    mut write: impl FnMut(FileStat) -> Result<(), ssh2::Error>,
+) -> Result<(), String> {
+    let (Some(uid), Some(gid), Some(mode)) = (original.uid, original.gid, original.perm) else {
+        return Err("原文件的用户、用户组或权限信息不完整，已取消覆盖".to_string());
+    };
+    let current = read().map_err(|error| format!("无法读取远程临时文件属性：{error}"))?;
+    if !original.is_file() || !current.is_file() {
+        return Err("仅支持替换普通文件".to_string());
+    }
+    let same_owner = |stat: &FileStat| stat.uid == Some(uid) && stat.gid == Some(gid);
+    let permissions = mode & 0o7777;
+    let same_mode = |stat: &FileStat| stat.perm.map(|p| p & 0o7777) == Some(permissions);
+    if same_owner(&current) && same_mode(&current) {
+        return Ok(());
+    }
+
+    // Avoid unnecessary chown requests, and apply the mode last because
+    // changing ownership can clear the setuid/setgid bits.
+    if !same_owner(&current) {
+        write(owner_attributes(original, Some(uid), Some(gid))?)
+            .map_err(|error| format!("无法保留远程文件的用户和用户组：{error}"))?;
+    }
+    write(FileStat {
         size: None,
-        uid,
-        gid,
-        perm,
+        uid: None,
+        gid: None,
+        perm: Some(permissions),
         atime: None,
         mtime: None,
-    };
-    // Owner first: changing it can clear setuid/setgid bits.
-    if let (Some(uid), Some(gid)) = (original.uid, original.gid) {
-        let _ = sftp.setstat(replacement, attributes(Some(uid), Some(gid), None));
+    })
+    .map_err(|error| format!("无法保留远程文件权限：{error}"))?;
+    let actual = read().map_err(|error| format!("无法核对远程临时文件属性：{error}"))?;
+    if !actual.is_file() || !same_owner(&actual) || !same_mode(&actual) {
+        return Err("远程临时文件的用户、用户组或权限与原文件不一致，已取消覆盖".to_string());
     }
-    if let Some(permissions) = original.perm {
-        let _ = sftp.setstat(
-            replacement,
-            attributes(None, None, Some(permissions & 0o7777)),
-        );
-    }
+    Ok(())
 }
 
 pub(super) fn replace_remote_upload_file(
@@ -593,7 +636,8 @@ pub(super) fn replace_remote_upload_file(
 
     // A retry may follow a process interruption after the original file was
     // moved aside but before the temporary upload was promoted.
-    if !remote_exists(sftp, remote_path) && remote_exists(sftp, &backup_path) {
+    let mut target = upload_target_stat(sftp, remote_path)?;
+    if target.is_none() && upload_target_stat(sftp, &backup_path)?.is_some() {
         sftp.rename(&backup_path, remote_path, Some(RenameFlags::empty()))
             .map_err(|error| {
                 format!(
@@ -601,25 +645,33 @@ pub(super) fn replace_remote_upload_file(
                     backup_path.display()
                 )
             })?;
+        target = upload_target_stat(sftp, remote_path)?;
     }
 
-    let target_stat = sftp.lstat(remote_path).ok();
-    if target_stat.as_ref().is_some_and(FileStat::is_dir) {
-        return Err("无法用文件覆盖同名目录".to_string());
-    }
-    if target_stat.is_none() {
+    let Some(target) = target else {
         return sftp
             .rename(temporary_path, remote_path, Some(RenameFlags::empty()))
             .map_err(|error| format!("无法保存上传文件：{error}"));
+    };
+    if target.is_dir() {
+        return Err("无法用文件覆盖同名目录".to_string());
     }
     if !overwrite {
         return Err("远程目标已存在，需要确认覆盖".to_string());
     }
 
     // For a symlink the attributes that matter are the target's.
-    let replaced = sftp.stat(remote_path).ok().or(target_stat);
-    if let Some(replaced) = replaced.filter(FileStat::is_file) {
-        inherit_replaced_file_attributes(sftp, &replaced, temporary_path);
+    let original = if target.file_type().is_symlink() {
+        sftp.stat(remote_path)
+            .map_err(|error| format!("无法读取远程链接目标属性：{error}"))?
+    } else {
+        target
+    };
+    if let Err(error) = inherit_replaced_file_attributes(sftp, &original, temporary_path) {
+        // A partially applied ownership change makes this part unsafe to reuse.
+        sftp.unlink(temporary_path)
+            .map_err(|cleanup| format!("{error}；无法清理上传临时文件：{cleanup}"))?;
+        return Err(error);
     }
 
     if remote_exists(sftp, &backup_path) {
@@ -817,6 +869,94 @@ use super::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_stat(uid: u32, gid: u32, mode: u32) -> FileStat {
+        FileStat {
+            size: Some(42),
+            uid: Some(uid),
+            gid: Some(gid),
+            perm: Some(0o100000 | mode),
+            atime: None,
+            mtime: None,
+        }
+    }
+
+    #[test]
+    fn rejects_denied_ownership_or_permission_changes() {
+        let original = file_stat(1001, 1002, 0o755);
+        for (uid, expected_error) in [(0, "用户和用户组"), (1001, "权限")] {
+            let mut writes = 0;
+            let error = sync_replacement_attributes(
+                &original,
+                || Ok(file_stat(uid, 1002, 0o600)),
+                |_| {
+                    writes += 1;
+                    Err(ssh2::Error::new(ssh2::ErrorCode::SFTP(3), "denied"))
+                },
+            )
+            .unwrap_err();
+            assert!(error.contains(expected_error));
+            assert_eq!(writes, 1);
+        }
+    }
+
+    #[test]
+    fn restores_owner_before_mode_and_verifies_both() {
+        let original = file_stat(1001, 1002, 0o755);
+        let mut stats = [file_stat(0, 0, 0o600), original.clone()].into_iter();
+        let mut changes = Vec::new();
+        sync_replacement_attributes(
+            &original,
+            || Ok(stats.next().unwrap()),
+            |stat| {
+                assert_eq!((stat.size, stat.atime, stat.mtime), (None, None, None));
+                changes.push((stat.uid, stat.gid, stat.perm));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            changes,
+            [(Some(1001), Some(1002), None), (None, None, Some(0o755))]
+        );
+        assert!(stats.next().is_none());
+    }
+
+    #[test]
+    fn rejects_silently_ignored_changes_and_missing_attributes() {
+        let original = file_stat(1001, 1002, 0o600);
+        for unchanged in [
+            file_stat(1001, 1002, 0o644),
+            file_stat(1001, 0, 0o600),
+            file_stat(0, 1002, 0o600),
+        ] {
+            assert!(
+                sync_replacement_attributes(&original, || Ok(unchanged.clone()), |_| Ok(()))
+                    .is_err()
+            );
+        }
+        let incomplete = FileStat {
+            gid: None,
+            ..original.clone()
+        };
+        assert!(sync_replacement_attributes(
+            &incomplete,
+            || Ok(original.clone()),
+            |_| panic!("missing metadata must stop replacement")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn skips_setstat_when_the_temporary_file_already_matches() {
+        let original = file_stat(1001, 1002, 0o600);
+        sync_replacement_attributes(
+            &original,
+            || Ok(original.clone()),
+            |_| panic!("unnecessary setstat"),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn throttles_intermediate_running_progress_events() {

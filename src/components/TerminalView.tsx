@@ -519,26 +519,24 @@ function TerminalView({
 
     const dataDisposable = terminal.onData((data) => {
       if (!connectedRef.current || shellIntegrationMutationRef.current) return;
-      const tracked = trackTerminalInput(inputStateRef.current, data);
-      inputStateRef.current = tracked.state;
-      historyCompletionAddon.synchronizeInput(
-        tracked.state.value,
-        tracked.state.reliable,
-      );
-      // Without shell integration there is no way to tell a prompt from a
-      // password request, so nothing is recorded.
-      const enteredAtShellPrompt =
-        shellIntegrationStateRef.current === "ready" &&
-        historyCompletionAddon.isPromptReady;
-      if (data.includes("\r") || data.includes("\n")) {
-        historyCompletionAddon.setPromptReady(false);
+      // Don't buffer input between prompts, even when a paste spans events.
+      if (historyCompletionAddon.isPromptReady) {
+        const tracked = trackTerminalInput(inputStateRef.current, data);
+        inputStateRef.current = tracked.state;
+        historyCompletionAddon.synchronizeInput(
+          tracked.state.value,
+          tracked.state.reliable,
+        );
+        if (data.includes("\r") || data.includes("\n")) {
+          historyCompletionAddon.setPromptReady(false);
+        }
+        recordableTerminalSubmissions(
+          tracked.submissions,
+          shellIntegrationStateRef.current === "ready",
+        ).forEach((command) => {
+          recordTerminalHistoryRef.current(command);
+        });
       }
-      recordableTerminalSubmissions(
-        tracked.submissions,
-        enteredAtShellPrompt,
-      ).forEach((command) => {
-        recordTerminalHistoryRef.current(command);
-      });
       void invoke("ssh_write", {
         sessionId: session.id,
         data: Array.from(new TextEncoder().encode(data)),

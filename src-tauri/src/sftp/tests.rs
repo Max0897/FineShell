@@ -490,6 +490,7 @@ fn completes_a_live_sftp_round_trip() -> Result<(), String> {
             return Err("目录列表没有返回测试文件".to_string());
         }
 
+        super::set_permissions(&sftp, &source_path, 0o640)?;
         let opened = super::read_remote_text_file(&sftp, &source_path)?;
         if opened.content.as_bytes() != content {
             return Err("文本编辑器读取内容与上传内容不一致".to_string());
@@ -504,6 +505,9 @@ fn completes_a_live_sftp_round_trip() -> Result<(), String> {
         if saved.content != edited_content {
             return Err("文本编辑器保存内容无效".to_string());
         }
+        if saved.permissions != Some(0o640) {
+            return Err("文本编辑器保存后文件权限发生变化".to_string());
+        }
         super::copy_remote_entry(&sftp, &source_path, &copied_path, false)?;
         let copied = super::read_remote_text_file(&sftp, &copied_path)?;
         if copied.content != edited_content {
@@ -516,12 +520,20 @@ fn completes_a_live_sftp_round_trip() -> Result<(), String> {
         let overwrite_temporary_path =
             remote_upload_temporary_path(&overwritten_path, "live-overwrite")?;
         let mut overwritten = sftp
-            .create(Path::new(&overwritten_path))
+            .create(&overwrite_temporary_path)
             .map_err(|error| format!("创建待覆盖测试文件失败：{error}"))?;
         overwritten
             .write_all(b"old content\n")
             .map_err(|error| format!("写入待覆盖测试文件失败：{error}"))?;
         drop(overwritten);
+        replace_remote_upload_file(
+            &sftp,
+            &overwrite_temporary_path,
+            Path::new(&overwritten_path),
+            false,
+            "live-overwrite",
+        )?;
+        super::set_permissions(&sftp, &overwritten_path, 0o755)?;
         let mut overwrite_temporary = sftp
             .create(&overwrite_temporary_path)
             .map_err(|error| format!("创建覆盖测试临时文件失败：{error}"))?;
@@ -539,6 +551,9 @@ fn completes_a_live_sftp_round_trip() -> Result<(), String> {
         let overwritten = super::read_remote_text_file(&sftp, &overwritten_path)?;
         if overwritten.content != "new content\n" {
             return Err("同名上传覆盖后的远程文件内容不一致".to_string());
+        }
+        if overwritten.permissions != Some(0o755) {
+            return Err("同名上传覆盖后没有保留脚本可执行权限".to_string());
         }
 
         sftp.mkdir(Path::new(&source_directory), 0o750)

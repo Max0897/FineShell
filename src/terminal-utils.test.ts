@@ -165,6 +165,25 @@ describe("terminal input tracking", () => {
     ]);
   });
 
+  test("never promotes a later pasted line when the first line is untrackable", () => {
+    for (const data of [
+      "\u001b[200~first\rprivate-marker\rthird\u001b[201~",
+      "\rprivate-marker\r",
+      "  \nprivate-marker\n",
+      "first\t\rprivate-marker\r",
+    ]) {
+      const pasted = trackTerminalInput(EMPTY_TERMINAL_INPUT_STATE, data);
+      expect(recordableTerminalSubmissions(pasted.submissions, true)).toEqual([]);
+      expect(pasted.state).toEqual(EMPTY_TERMINAL_INPUT_STATE);
+    }
+  });
+
+  test("does not carry a pasted tail into the next shell prompt", () => {
+    const pasted = trackTerminalInput(EMPTY_TERMINAL_INPUT_STATE, "pwd\rprivate-marker");
+    expect(pasted.submissions).toEqual(["pwd"]);
+    expect(trackTerminalInput(pasted.state, "ls\r").submissions).toEqual(["ls"]);
+  });
+
   test("does not report input after cursor control sequences", () => {
     let result = trackTerminalInput(
       EMPTY_TERMINAL_INPUT_STATE,

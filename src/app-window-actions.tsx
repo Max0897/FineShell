@@ -210,7 +210,7 @@ export async function persistHostFingerprint(
       ]);
     }
   } catch {
-    // Configuration persistence must not interrupt an active SSH connection.
+    Message.warning("SSH 已连接，但主机指纹保存失败，下次连接可能需要重新确认");
   }
 }
 
