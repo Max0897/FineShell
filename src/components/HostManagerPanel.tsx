@@ -61,6 +61,12 @@ import {
   type HostTableRow,
 } from "../host-organization";
 import {
+  collectExpandableHostGroupKeys,
+  persistExpandedHostGroupKeys,
+  readExpandedHostGroupKeys,
+  resolveExpandedHostGroupKeys,
+} from "../host-list-expansion";
+import {
   loadConfiguration,
 } from "../config-database";
 import {
@@ -173,6 +179,13 @@ function HostManagerPanel({ onConnect, settings }: HostManagerPanelProps) {
   const [configurationLoading, setConfigurationLoading] = useState(true);
   const [configurationAction, setConfigurationAction] = useState(false);
   const [keyword, setKeyword] = useState("");
+  const [expandedGroupKeys, setExpandedGroupKeys] = useState<string[]>(() =>
+    readExpandedHostGroupKeys(),
+  );
+  const [searchExpandedGroupKeys, setSearchExpandedGroupKeys] = useState<{
+    keyword: string;
+    keys: string[];
+  } | null>(null);
   const [editorVisible, setEditorVisible] = useState(false);
   const [editingHost, setEditingHost] = useState<HostRecord | null>(null);
   const [historyVisible, setHistoryVisible] = useState(false);
@@ -286,6 +299,40 @@ function HostManagerPanel({ onConnect, settings }: HostManagerPanelProps) {
     () => buildHostTableTree(visibleHosts),
     [visibleHosts],
   );
+  const expandableHostGroupKeys = useMemo(
+    () => collectExpandableHostGroupKeys(hostTableRows),
+    [hostTableRows],
+  );
+  const searchActive = keyword.trim().length > 0;
+  const visibleExpandedGroupKeys = searchActive
+    ? searchExpandedGroupKeys?.keyword === keyword
+      ? resolveExpandedHostGroupKeys(
+          searchExpandedGroupKeys.keys,
+          expandableHostGroupKeys,
+        )
+      : expandableHostGroupKeys
+    : resolveExpandedHostGroupKeys(
+        expandedGroupKeys,
+        expandableHostGroupKeys,
+      );
+
+  function changeKeyword(value: string) {
+    setKeyword(value);
+    setSearchExpandedGroupKeys(null);
+  }
+
+  function changeExpandedRows(keys: (string | number)[]) {
+    const available = new Set(expandableHostGroupKeys);
+    const nextKeys = [...new Set(keys.map(String))].filter((key) =>
+      available.has(key),
+    );
+    if (searchActive) {
+      setSearchExpandedGroupKeys({ keyword, keys: nextKeys });
+      return;
+    }
+    setExpandedGroupKeys(nextKeys);
+    persistExpandedHostGroupKeys(nextKeys);
+  }
 
   function openHostEditor(host: HostRecord | null) {
     setEditingHost(host);
@@ -837,7 +884,7 @@ function HostManagerPanel({ onConnect, settings }: HostManagerPanelProps) {
           <div className="manager-toolbar-filters">
             <Input.Search
               allowClear
-              onChange={setKeyword}
+              onChange={changeKeyword}
               placeholder="搜索名称、地址或分组"
               value={keyword}
             />
@@ -890,13 +937,14 @@ function HostManagerPanel({ onConnect, settings }: HostManagerPanelProps) {
             className="host-tree-table"
             columns={hostColumns}
             data={hostTableRows}
-            defaultExpandAllRows
+            expandedRowKeys={visibleExpandedGroupKeys}
             expandProps={{ expandRowByClick: true }}
             indentSize={20}
             loading={configurationLoading}
             noDataElement={
               <Empty description={keyword ? "没有匹配的主机" : "暂无主机"} />
             }
+            onExpandedRowsChange={changeExpandedRows}
             onRow={(row) => ({
               onDoubleClick: (event) => {
                 if (
