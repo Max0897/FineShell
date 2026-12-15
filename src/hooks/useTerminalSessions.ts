@@ -11,7 +11,8 @@ import type {
 import { confirmHostFingerprint, persistHostFingerprint } from "../app-window-actions";
 import { recordDiagnostic, diagnosticInvoke as invoke } from "../diagnostics";
 import { withHostDefaults } from "../host-storage";
-import { knownHostTargetKey } from "../known-hosts";
+import { loadConfiguration } from "../config-database";
+import { knownHostTargetKey, trustedHostFingerprint } from "../known-hosts";
 import {
   commandErrorMessage,
   listenProtocolEvent,
@@ -37,6 +38,7 @@ export function useTerminalSessions({
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const sessionsRef = useRef<TerminalSession[]>([]);
+  const connectionAttemptsRef = useRef(new Map<string, symbol>());
   const reconnectTimersRef = useRef(
     new Map<string, ReturnType<typeof setTimeout>>(),
   );
@@ -94,14 +96,24 @@ export function useTerminalSessions({
 
   const connectSession = useCallback(
     async function connect(session: TerminalSession, reconnectAttempt = 0) {
+      // A disconnect and a new attempt can share the same session id while
+      // the old one is still waiting for storage or fingerprint confirmation.
+      const attempts = connectionAttemptsRef.current;
+      const attempt = Symbol();
+      attempts.set(session.id, attempt);
+      const isCurrent = () => attempts.get(session.id) === attempt;
       recordDiagnostic("info", "ssh.session", "开始建立 SSH 会话", {
         authentication: session.host.authMethod,
         reconnectAttempt,
         sessionId: session.id,
       });
       try {
-        const result = await invoke<SshConnectResult>("ssh_connect", {
-          request: {
+        const knownHosts = await loadConfiguration()
+          .then((configuration) => configuration.knownHosts)
+          .catch(() => []);
+        if (!isCurrent()) return;
+        const requestConnection = async (expectedFingerprint?: string) => {
+          const request = {
             sessionId: session.id,
             hostId: sshCredentialId(session.host),
             address: session.host.address,
@@ -111,7 +123,7 @@ export function useTerminalSessions({
             privateKeyPath: session.host.privateKeyPath,
             connectTimeoutSeconds: session.host.connectTimeoutSeconds,
             keepAliveIntervalSeconds: session.host.keepAliveIntervalSeconds,
-            expectedFingerprint: session.host.hostFingerprint,
+            expectedFingerprint,
             proxy: session.proxy,
             jumpHost: jumpHostRequest(session.jumpHost),
             localPortForwards: session.host.localPortForwards ?? [],
@@ -119,23 +131,39 @@ export function useTerminalSessions({
             dynamicPortForwards: session.host.dynamicPortForwards ?? [],
             cols: 80,
             rows: 24,
-          },
-        });
-        if (intentionallyDisconnectedRef.current.has(session.id)) {
-          void invoke("ssh_disconnect", { sessionId: session.id }).catch(
-            () => undefined,
-          );
-          return;
-        }
+          };
+          const result = await invoke<SshConnectResult>("ssh_connect", {
+            request,
+          });
+          // A late success after closing needs cleanup. A newer attempt
+          // still using this session id must not be disconnected.
+          if (
+            !isCurrent() &&
+            result.status === "connected" &&
+            (intentionallyDisconnectedRef.current.has(session.id) ||
+              !sessionsRef.current.some((item) => item.id === session.id))
+          ) {
+            void invoke("ssh_disconnect", { sessionId: session.id }).catch(
+              () => undefined,
+            );
+          }
+          return result;
+        };
+        let result = await requestConnection(
+          trustedHostFingerprint(
+            knownHosts,
+            session.host,
+            session.host.hostFingerprint,
+          ),
+        );
+        if (!isCurrent()) return;
         if (result.status === "hostKeyVerificationRequired") {
           updateSession(session.id, {
             status: "connecting",
             error: "等待确认主机指纹",
           });
           const accepted = await confirmHostFingerprint(session.host, result);
-          if (!sessionsRef.current.some((item) => item.id === session.id)) {
-            return;
-          }
+          if (!isCurrent()) return;
           if (!accepted) {
             updateSession(session.id, {
               status: "failed",
@@ -146,18 +174,18 @@ export function useTerminalSessions({
             return;
           }
 
-          const trustedHost = {
-            ...session.host,
-            hostFingerprint: result.fingerprint,
-          };
-          await persistHostFingerprint(trustedHost, result.fingerprint);
-          updateSession(session.id, {
-            status: "connecting",
-            error: undefined,
-            host: trustedHost,
-          });
-          await connect({ ...session, host: trustedHost }, reconnectAttempt);
-          return;
+          // Pin this retry to the exact key the user saw. Only persist it
+          // after the server has proved it still has that key.
+          updateSession(session.id, { error: undefined });
+          result = await requestConnection(result.fingerprint);
+          if (!isCurrent()) return;
+          if (result.status === "hostKeyVerificationRequired") {
+            updateSession(session.id, {
+              status: "failed",
+              error: "确认后主机指纹再次变更，已停止连接，请重新核对",
+            });
+            return;
+          }
         }
         clearReconnectTimer(session.id);
         updateSession(session.id, {
@@ -176,8 +204,7 @@ export function useTerminalSessions({
           sessionId: session.id,
         });
       } catch (error) {
-        if (intentionallyDisconnectedRef.current.has(session.id)) return;
-        if (!sessionsRef.current.some((item) => item.id === session.id)) return;
+        if (!isCurrent()) return;
         const message = commandErrorMessage(error);
         recordDiagnostic("error", "ssh.session", "SSH 会话连接失败", {
           error: message,
@@ -215,6 +242,8 @@ export function useTerminalSessions({
               : message,
           reconnectAttempt,
         });
+      } finally {
+        if (isCurrent()) attempts.delete(session.id);
       }
     },
     [clearReconnectTimer, updateSession],
@@ -289,6 +318,7 @@ export function useTerminalSessions({
 
   const disconnectSession = useCallback(
     (sessionId: string) => {
+      connectionAttemptsRef.current.delete(sessionId);
       clearReconnectTimer(sessionId);
       manualReconnectsRef.current.delete(sessionId);
       intentionallyDisconnectedRef.current.add(sessionId);
@@ -318,6 +348,7 @@ export function useTerminalSessions({
 
       const current = sessionsRef.current;
       closingIds.forEach((sessionId) => {
+        connectionAttemptsRef.current.delete(sessionId);
         clearReconnectTimer(sessionId);
         manualReconnectsRef.current.delete(sessionId);
         intentionallyDisconnectedRef.current.delete(sessionId);
@@ -520,6 +551,7 @@ export function useTerminalSessions({
 
   useEffect(
     () => () => {
+      connectionAttemptsRef.current.clear();
       reconnectTimersRef.current.forEach((timer) => clearTimeout(timer));
       reconnectTimersRef.current.clear();
       manualReconnectsRef.current.clear();
@@ -532,6 +564,7 @@ export function useTerminalSessions({
           () => undefined,
         );
       });
+      sessionsRef.current = [];
     },
     [],
   );

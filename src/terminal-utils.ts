@@ -117,13 +117,15 @@ export function trackTerminalInput(
   let current = { ...state };
   const submissions: string[] = [];
 
-  for (const character of Array.from(data)) {
+  for (const character of data) {
     if (character === "\r" || character === "\n") {
       if (current.reliable && current.value.trim()) {
         submissions.push(current.value.trim());
       }
+      // Only the first physical line started at this prompt. Even if it was
+      // empty or escaped (bracketed paste), never track the rest of the paste.
       current = { ...EMPTY_TERMINAL_INPUT_STATE };
-      continue;
+      break;
     }
     if (character === "\u0003" || character === "\u0015") {
       current = { ...EMPTY_TERMINAL_INPUT_STATE };
@@ -151,6 +153,18 @@ export function trackTerminalInput(
   }
 
   return { state: current, submissions };
+}
+
+/**
+ * Only a line entered at a waiting shell prompt is a command. Anything typed
+ * while a program is running — a sudo password, a REPL statement, the rest of
+ * a pasted block — must not be stored or offered back as a completion.
+ */
+export function recordableTerminalSubmissions(
+  submissions: readonly string[],
+  enteredAtShellPrompt: boolean,
+) {
+  return enteredAtShellPrompt ? submissions.slice(0, 1) : [];
 }
 
 interface SessionTabTarget {

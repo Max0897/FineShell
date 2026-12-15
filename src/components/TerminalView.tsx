@@ -43,6 +43,7 @@ import {
   isTerminalSessionOperational,
   isWindowsTerminalPasteShortcut,
   terminalStatusNoticeKey,
+  recordableTerminalSubmissions,
   trackTerminalInput,
 } from "../terminal-utils";
 import { loadConfiguration } from "../config-database";
@@ -518,18 +519,24 @@ function TerminalView({
 
     const dataDisposable = terminal.onData((data) => {
       if (!connectedRef.current || shellIntegrationMutationRef.current) return;
-      const tracked = trackTerminalInput(inputStateRef.current, data);
-      inputStateRef.current = tracked.state;
-      historyCompletionAddon.synchronizeInput(
-        tracked.state.value,
-        tracked.state.reliable,
-      );
-      if (data.includes("\r") || data.includes("\n")) {
-        historyCompletionAddon.setPromptReady(false);
+      // Don't buffer input between prompts, even when a paste spans events.
+      if (historyCompletionAddon.isPromptReady) {
+        const tracked = trackTerminalInput(inputStateRef.current, data);
+        inputStateRef.current = tracked.state;
+        historyCompletionAddon.synchronizeInput(
+          tracked.state.value,
+          tracked.state.reliable,
+        );
+        if (data.includes("\r") || data.includes("\n")) {
+          historyCompletionAddon.setPromptReady(false);
+        }
+        recordableTerminalSubmissions(
+          tracked.submissions,
+          shellIntegrationStateRef.current === "ready",
+        ).forEach((command) => {
+          recordTerminalHistoryRef.current(command);
+        });
       }
-      tracked.submissions.forEach((command) => {
-        recordTerminalHistoryRef.current(command);
-      });
       void invoke("ssh_write", {
         sessionId: session.id,
         data: Array.from(new TextEncoder().encode(data)),
